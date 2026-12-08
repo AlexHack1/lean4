@@ -60,13 +60,20 @@ structure CommandElaboratingSnapshot extends Snapshot where
   infoTreeSnap : SnapshotTask SnapshotLeaf
   /-- Additional, untyped snapshots used for reporting, not reuse. -/
   reportSnap : SnapshotTask SnapshotTree
+  /--
+  Transformation to apply to everything above when presenting it. Non-identity only for commands
+  reused below an edit (see `Elab.reuseBelowProofEdit`), where it moves positions to the current
+  text.
+  -/
+  transform : SnapshotTreeTransform := {}
 deriving Nonempty
 instance : ToSnapshotTree CommandElaboratingSnapshot where
-  toSnapshotTreeM s := return ⟨← Snapshot.transform s.toSnapshot,
-    #[← s.elabSnap.transform,
-      ← s.resultSnap.transform,
-      ← s.infoTreeSnap.transform,
-      ← s.reportSnap.transform]⟩
+  toSnapshotTreeM s := withReader (·.compose s.transform) do
+    return ⟨← Snapshot.transform s.toSnapshot,
+      #[← s.elabSnap.transform,
+        ← s.resultSnap.transform,
+        ← s.infoTreeSnap.transform,
+        ← s.reportSnap.transform]⟩
 
 /-- State after a command has been parsed. -/
 structure CommandParsedSnapshot extends Snapshot where

@@ -218,3 +218,15 @@ partial def InfoTree.addTrailing? (trailing : Substring.Raw) : Elab.InfoTree →
 /-- Adds the given trailing substring to all adjacent syntax in the info tree. -/
 def InfoTree.addTrailing (trailing : Substring.Raw) (t : Elab.InfoTree) : Elab.InfoTree :=
   t.addTrailing? trailing |>.getD t
+
+/--
+Applies `f` to the syntax of every node in the info tree and replaces the file map of all command
+contexts. Used to move info trees of reused commands to new source positions after an edit above
+them.
+-/
+partial def InfoTree.mapSyntax (f : Syntax → Syntax) (fileMap : FileMap) :
+    Elab.InfoTree → Elab.InfoTree
+  | .context (.commandCtx i) t => .context (.commandCtx { i with fileMap }) (t.mapSyntax f fileMap)
+  | .context i t => .context i (t.mapSyntax f fileMap)
+  | .node info children => .node (info.setStx (f info.stx)) (children.map (·.mapSyntax f fileMap))
+  | .hole id => .hole id

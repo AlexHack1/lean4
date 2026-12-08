@@ -34,10 +34,14 @@ private partial def mkCmdSnaps (initSnap : Language.Lean.InitialSnapshot) :
 where
   go cmdParsed :=
     cmdParsed.elabSnap.resultSnap.task.asServerTask.mapCheap fun result =>
+      -- move info trees of commands reused below an edit to the current positions, if necessary
+      let cmdState := { result.cmdState with
+        infoState.trees := result.cmdState.infoState.trees.map
+          cmdParsed.elabSnap.transform.transformInfoTree }
       .ok <| .cons {
         stx := cmdParsed.stx
         mpState := cmdParsed.parserState
-        cmdState := result.cmdState
+        cmdState
       } (match cmdParsed.nextCmdSnap? with
         | some next => .delayed <| next.task.asServerTask.bindCheap go
         | none => .nil)

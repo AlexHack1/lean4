@@ -241,6 +241,13 @@ open Lean.Parser
 structure LeanProcessingContext extends ProcessingContext where
   /-- Position of the first file difference if there was a previous invocation. -/
   firstDiffPos? : Option String.Pos.Raw
+  /-- Input context of the previous invocation, if any. -/
+  oldInputCtx? : Option InputContext := none
+  /--
+  End of the changed region in the *old* text if there was a previous invocation: the old and new
+  text agree after it (and before `firstDiffPos?`).
+  -/
+  oldEditEnd? : Option String.Pos.Raw := none
 
 /-- Monad transformer holding all relevant data for Lean processing. -/
 abbrev LeanProcessingT m := ReaderT LeanProcessingContext m
@@ -261,8 +268,31 @@ ruled out.
 def LeanProcessingM.run (act : LeanProcessingM α) (oldInputCtx? : Option InputContext) :
     ProcessingM α := do
   -- compute position of syntactic change once
-  let firstDiffPos? := oldInputCtx?.map (·.inputString.firstDiffPos (← read).inputString)
-  ReaderT.adapt ({ · with firstDiffPos? }) act
+  let newInput := (← read).inputString
+  let firstDiffPos? := oldInputCtx?.map (·.inputString.firstDiffPos newInput)
+  -- and the end of the changed region, for moving reused results below it
+  let oldEditEnd? : Option String.Pos.Raw := match oldInputCtx?, firstDiffPos? with
+    | some old, some firstDiff =>
+      some ⟨old.inputString.utf8ByteSize -
+        commonSuffixLength old.inputString newInput firstDiff.byteIdx⟩
+    | _, _ => none
+  ReaderT.adapt ({ · with firstDiffPos?, oldInputCtx?, oldEditEnd? }) act
+where
+  /--
+  Byte length of the longest common suffix of `a` and `b` that does not reach into their common
+  prefix of length `prefixLen` and does not start inside a UTF-8 character.
+  -/
+  commonSuffixLength (a b : String) (prefixLen : Nat) : Nat := Id.run do
+    let a := a.toUTF8
+    let b := b.toUTF8
+    let maxLen := min a.size b.size - prefixLen
+    let mut n := 0
+    while n < maxLen && a[a.size - 1 - n]! == b[b.size - 1 - n]! do
+      n := n + 1
+    -- move the start of the suffix past UTF-8 continuation bytes
+    while n > 0 && (a[a.size - n]! &&& 0xC0) == 0x80 do
+      n := n - 1
+    return n
 
 /--
 Returns true if there was a previous run and the given position is before any textual change
@@ -363,6 +393,166 @@ register_builtin_option experimental.module : Bool := {
   defValue := false
   descr := "no-op, deprecated"
 }
+
+/--
+After an edit that only changes the proof of a theorem, or only whitespace after a command, reuse
+the results of all following commands instead of re-elaborating them.
+-/
+register_builtin_option Elab.reuseBelowProofEdit : Bool := {
+  defValue := true
+  descr := "(experimental) after an edit that only changes the proof of a theorem, or only \
+    whitespace after a command, reuse the results of all following commands instead of \
+    re-elaborating them. Later commands cannot see proofs (proof irrelevance), so their results \
+    are unaffected."
+}
+
+/-! ## Reuse below a proof-only edit
+
+When an edit only changes the proof of a theorem, no later command can be affected by it: later
+commands only see the theorem's statement, and the theorem is added with that statement even if
+the new proof fails. So instead of re-elaborating everything below the changed command, we keep
+the old results of all following commands and only move their positions to the new text. -/
+
+/--
+If `stx` is a `theorem` declaration, returns the start position of its proof (`declVal`), i.e.
+everything before it is the theorem's header (modifiers, attributes, name, binders, statement).
+-/
+private def theoremProofStart? (stx : Syntax) : Option String.Pos.Raw := do
+  guard <| stx.isOfKind ``Lean.Parser.Command.declaration
+  let decl := stx[1]
+  guard <| decl.isOfKind ``Lean.Parser.Command.«theorem»
+  decl[3].getPos?
+
+/--
+Whether the command (or a command nested in it, e.g. under `#guard_msgs`) can observe the *proofs*
+of earlier theorems, such as `#print axioms`, and thus must not be reused after a proof-only edit.
+-/
+private def observesProofs (stx : Syntax) : Bool :=
+  let kinds := [`Lean.Parser.Command.print, `Lean.Parser.Command.printAxioms,
+    `Lean.Parser.Command.printEqns, `Lean.reduceCmd]
+  (stx.find? fun s => kinds.contains s.getKind).isSome
+
+/-- Whether the task is finished and was not cancelled. -/
+private def isFinishedUncancelled (t : SnapshotTask α) : BaseIO Bool := do
+  if let some tk := t.cancelTk? then
+    if (← tk.isSet) then
+      return false
+  IO.hasFinished t.task
+
+/-- Whether all tasks in the snapshot tree are finished and none was cancelled. -/
+private partial def isCompleteTree (t : SnapshotTree) : BaseIO Bool := do
+  for c in t.children do
+    unless (← isFinishedUncancelled c) do
+      return false
+    unless (← isCompleteTree c.task.get) do
+      return false
+  return true
+
+/--
+Whether the commands starting at `t` can be reused below an edit: all of their elaboration has
+finished without being cancelled (so the results are complete) and, if `checkObservers` is set
+(proof-only edits), none of them observes proofs.
+-/
+private partial def areReusableCmds (t : SnapshotTask CommandParsedSnapshot)
+    (checkObservers : Bool) : BaseIO Bool := do
+  unless (← isFinishedUncancelled t) do
+    return false
+  let snap := t.task.get
+  if checkObservers && observesProofs snap.stx then
+    return false
+  let e := snap.elabSnap
+  unless (← isFinishedUncancelled e.elabSnap) && (← isFinishedUncancelled e.resultSnap) &&
+      (← isFinishedUncancelled e.infoTreeSnap) && (← isFinishedUncancelled e.reportSnap) do
+    return false
+  unless (← isCompleteTree e.reportSnap.task.get) do
+    return false
+  match snap.nextCmdSnap? with
+  | some next => areReusableCmds next checkObservers
+  | none      => return true
+
+/-- Whether the bytes `[start, stop)` of `s` are all whitespace (space, tab, newline, return). -/
+private def isWhitespaceRange (s : String) (start stop : Nat) : Bool := Id.run do
+  let bytes := s.toUTF8
+  let mut i := start
+  while i < stop do
+    let b := bytes[i]!
+    unless b == 32 || b == 9 || b == 10 || b == 13 do
+      return false
+    i := i + 1
+  return true
+
+/--
+Rebuilds a chain of finished command snapshots with positions moved by `sh`: syntax and parser
+state eagerly (they are used for reuse decisions on the next edit), everything inside `elabSnap`
+lazily via its `transform`.
+-/
+private partial def shiftCmds (sh : PosShift) (snap : CommandParsedSnapshot) :
+    BaseIO CommandParsedSnapshot := do
+  let nextCmdSnap? ← snap.nextCmdSnap?.mapM fun next => do
+    return .finished none (← shiftCmds sh next.task.get)
+  return { snap with
+    diagnostics := ← Snapshot.Diagnostics.ofMessageLog (snap.diagnostics.shift sh).msgLog
+    stx := sh.stx snap.stx
+    parserState := { snap.parserState with pos := sh.pos snap.parserState.pos }
+    elabSnap := { snap.elabSnap with
+      transform := ({ posShift? := some sh } : SnapshotTreeTransform).compose snap.elabSnap.transform }
+    nextCmdSnap? }
+
+/--
+Decides whether the edit that changed command `old` (now parsed as `stx` with resulting
+`parserState`) cannot affect any command below it, so that all old commands below it can be
+reused. That is the case if the edit
+* only changed the proof of a theorem (later commands only see its statement), or
+* only changed whitespace after the command's last token (any kind of command; its meaning is
+  unchanged).
+
+If so, returns the old next command and the position shift to apply.
+-/
+private def checkReuseBelow (old : CommandParsedSnapshot) (stx : Syntax)
+    (parserState : Parser.ModuleParserState) (opts : Options) :
+    LeanProcessingM (Option (SnapshotTask CommandParsedSnapshot × PosShift)) := do
+  let ctx ← read
+  unless Elab.reuseBelowProofEdit.get opts && !internal.cmdlineSnapshots.get opts do
+    return none
+  let some firstDiff := ctx.firstDiffPos? | return none
+  let some oldEditEnd := ctx.oldEditEnd? | return none
+  let some oldInputCtx := ctx.oldInputCtx? | return none
+  let some oldNext := old.nextCmdSnap? | return none
+  let trace (msg : String) : BaseIO Unit := do
+    if opts.getBool `trace.Elab.reuse then
+      let _ ← (IO.eprintln s!"reuse below edit: {msg}").toBaseIO
+  let editDelta := Int.ofNat ctx.inputString.utf8ByteSize -
+    Int.ofNat oldInputCtx.inputString.utf8ByteSize
+  -- 1a. whitespace-only edit after the command's last token (any kind of command)
+  let newEditEnd := (Int.ofNat oldEditEnd.byteIdx + editDelta).toNat
+  let wsOnly := old.stx.getTailPos?.any (· ≤ firstDiff) &&
+    isWhitespaceRange oldInputCtx.inputString firstDiff.byteIdx oldEditEnd.byteIdx &&
+    isWhitespaceRange ctx.inputString firstDiff.byteIdx newEditEnd
+  -- 1b. otherwise: old and new command are theorems with the same header, and the edit starts in
+  -- the proof
+  unless wsOnly do
+    let (some proofStart, some proofStart') := (theoremProofStart? old.stx, theoremProofStart? stx)
+      | return none
+    let headersEq := old.stx[0].eqWithInfo stx[0] &&
+      (List.range 3).all fun i => old.stx[1][i].eqWithInfo stx[1][i]
+    unless proofStart == proofStart' && proofStart ≤ firstDiff && headersEq do
+      trace "edit is neither whitespace-only nor inside a theorem's proof"
+      return none
+  -- 2. the edit ends inside the command, and the new command absorbs exactly the whole edit, so
+  -- the text after it is unchanged and parses to the same commands as before
+  unless oldEditEnd ≤ old.parserState.pos &&
+      Int.ofNat parserState.pos.byteIdx == Int.ofNat old.parserState.pos.byteIdx + editDelta &&
+      parserState.recovering == old.parserState.recovering do
+    trace "edit changes where the command ends"
+    return none
+  -- 3. all later commands are completely elaborated and, for proof edits, none of them observes
+  -- proofs (after a whitespace-only edit the command's results, proof included, are unchanged)
+  unless (← areReusableCmds oldNext (checkObservers := !wsOnly)) do
+    trace "later commands are still running or observe proofs"
+    return none
+  trace s!"reusing all later commands after {if wsOnly then "whitespace-only" else "proof-only"} edit"
+  return some (oldNext, { origMap := oldInputCtx.fileMap, edits := #[(oldEditEnd, editDelta)]
+                          newMap := ctx.fileMap })
 
 /--
 Entry point of the Lean language processor.
@@ -601,6 +791,7 @@ where
         Parser.parseCommand ctx.toInputContext pmctx parserState .empty
 
     -- semi-fast path
+    let mut reuseBelow? : Option (SnapshotTask CommandParsedSnapshot × PosShift) := none
     if let some old := old? then
       -- NOTE: as `parserState.pos` includes trailing whitespace, this forces reprocessing even if
       -- only that whitespace changes, which is wasteful but still necessary because it may
@@ -608,11 +799,14 @@ where
       if stx.eqWithInfo old.stx then
         -- Here we must make sure to pass the *new* parser state; see NOTE in `unchanged`
         return (← unchanged old parserState)
-      -- On first change, immediately cancel old invocation for all subsequent commands. This
-      -- includes setting the global parse cancellation token, which is stored in
-      -- `next?` below. Thus we can be sure that no further commands will start to elaborate in the
-      -- old invocation from this point on.
-      old.nextCmdSnap?.forM (·.cancelRec)
+      -- If the edit cannot affect later commands, keep them; see `Elab.reuseBelowProofEdit`
+      reuseBelow? ← checkReuseBelow old stx parserState scope.opts
+      if reuseBelow?.isNone then
+        -- On first change, immediately cancel old invocation for all subsequent commands. This
+        -- includes setting the global parse cancellation token, which is stored in
+        -- `next?` below. Thus we can be sure that no further commands will start to elaborate in the
+        -- old invocation from this point on.
+        old.nextCmdSnap?.forM (·.cancelRec)
       -- For the current command, we depend on the elaborator to either reuse parts of `old` or
       -- cancel them as soon as reuse can be ruled out.
 
@@ -679,6 +873,9 @@ where
           reportSnap := { stx? := none, reportingRange := initRange?, task := reportPromise.result!, cancelTk? := none }
         }
       }
+      -- the elaborator's own snapshots of a command reused below an earlier edit still refer to
+      -- the old positions, so do not offer them for reuse
+      let old? := old?.filter (·.elabSnap.transform.isIdentity)
       let cmdState ← doElab stx revCmds cmdState beginPos
         { old? := old?.map fun old => ⟨old.stx, old.elabSnap.elabSnap⟩, new := elabPromise }
         elabCmdCancelTk ctx
@@ -749,8 +946,12 @@ where
             cancelTk? := none
           }
       if let some next := next? then
-        -- We're definitely off the fast-forwarding path now
-        parseCmd none parserState cmdState next (sync := false) elabCmdCancelTk (stx :: revCmds) ctx
+        if let some (oldNext, sh) := reuseBelow? then
+          -- edit cannot affect later commands: keep them, moved to their new positions
+          next.resolve (← shiftCmds sh oldNext.task.get)
+        else
+          -- We're definitely off the fast-forwarding path now
+          parseCmd none parserState cmdState next (sync := false) elabCmdCancelTk (stx :: revCmds) ctx
 
   doElab (stx : Syntax) (revCmds : List Syntax) (cmdState : Command.State) (beginPos : String.Pos.Raw)
       (snap : SnapshotBundle DynamicSnapshot) (cancelTk : IO.CancelToken) :

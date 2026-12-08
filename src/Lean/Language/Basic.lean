@@ -214,6 +214,54 @@ structure SnapshotTree where
 deriving Inhabited, TypeName
 
 /--
+Moves source positions after a text edit. Used for snapshots of commands *below* an edit that are
+reused without re-elaboration (see `Elab.reuseBelowProofEdit`): all their data still refers to the
+text they were elaborated on and is moved to the current text when read.
+-/
+structure PosShift where
+  /-- File map of the text the shifted data was produced for. -/
+  origMap : FileMap
+  /--
+  Edits since then, oldest first: a byte position `p ≥ editEnd` (in the text before that edit) moves
+  by `delta` bytes.
+  -/
+  edits : Array (String.Pos.Raw × Int)
+  /-- File map of the current text. -/
+  newMap : FileMap
+
+/-- Moves a byte position. -/
+def PosShift.pos (s : PosShift) (p : String.Pos.Raw) : String.Pos.Raw :=
+  s.edits.foldl (init := p) fun p (editEnd, delta) =>
+    if editEnd ≤ p then ⟨(Int.ofNat p.byteIdx + delta).toNat⟩ else p
+
+/-- Moves all positions in a syntax tree. -/
+partial def PosShift.stx (s : PosShift) : Syntax → Syntax
+  | .missing => .missing
+  | .node info kind args => .node (sourceInfo info) kind (args.map s.stx)
+  | .atom info val => .atom (sourceInfo info) val
+  | .ident info rawVal val preresolved => .ident (sourceInfo info) (substring rawVal) val preresolved
+where
+  -- only substrings of the original text move; e.g. empty synthetic substrings stay as they are
+  substring (ss : Substring.Raw) : Substring.Raw :=
+    if ss.str.utf8ByteSize == s.origMap.source.utf8ByteSize then
+      { str := s.newMap.source, startPos := s.pos ss.startPos, stopPos := s.pos ss.stopPos }
+    else ss
+  sourceInfo : SourceInfo → SourceInfo
+    | .original leading pos trailing endPos =>
+      .original (substring leading) (s.pos pos) (substring trailing) (s.pos endPos)
+    | .synthetic pos endPos canonical => .synthetic (s.pos pos) (s.pos endPos) canonical
+    | .none => .none
+
+/-- Moves all messages of the diagnostics. Interactive diagnostics are not memorized for the result. -/
+def Snapshot.Diagnostics.shift (s : PosShift) (d : Snapshot.Diagnostics) : Snapshot.Diagnostics :=
+  let position (p : Position) := s.newMap.toPosition (s.pos (s.origMap.ofPosition p))
+  let message (m : Message) := { m with pos := position m.pos, endPos := m.endPos.map position }
+  { msgLog := { d.msgLog with
+      reported := d.msgLog.reported.map message
+      unreported := d.msgLog.unreported.map message }
+    interactiveDiagsRef? := none }
+
+/--
 Transformation to be applied while walking a snapshot tree; applied implicitly on untyped walk
 in `toSnapshotTreeM`. Used so that snapshot trees inside the transformation stay identical across
 certain edits and thus allow for elab reuse.
@@ -223,24 +271,46 @@ More transformation elements may be added in the future.
 structure SnapshotTreeTransform where
   /-- Whitespace to be appended to contained syntax. -/
   addTrailing : Substring.Raw := "".toRawSubstring
+  /-- Position shift to be applied after `addTrailing`, if any. -/
+  posShift? : Option PosShift := none
 deriving Inhabited
 
 /-- Whether the transformation is the identity transformation. -/
 def SnapshotTreeTransform.isIdentity (trans : SnapshotTreeTransform) : Bool :=
-  trans.addTrailing.isEmpty
+  trans.addTrailing.isEmpty && trans.posShift?.isNone
 
 /-- Applies the transformation to the given syntax tree. -/
 def SnapshotTreeTransform.transformSyntax (trans : SnapshotTreeTransform) (stx : Syntax) : Syntax :=
-  stx.addTrailing trans.addTrailing
-
-/-- Applies the transformation to the given info tree. -/
-def SnapshotTreeTransform.transformInfoTree (trans : SnapshotTreeTransform) (t : Elab.InfoTree) : Elab.InfoTree :=
-  t.addTrailing trans.addTrailing
+  let stx := stx.addTrailing trans.addTrailing
+  match trans.posShift? with
+  | some s => s.stx stx
+  | none   => stx
 
 /-- Applies the transformation to the given info tree; `none` if the tree is unchanged. -/
 def SnapshotTreeTransform.transformInfoTree? (trans : SnapshotTreeTransform) (t : Elab.InfoTree) :
     Option Elab.InfoTree :=
-  t.addTrailing? trans.addTrailing
+  let t? := t.addTrailing? trans.addTrailing
+  match trans.posShift? with
+  | some s => some <| (t?.getD t).mapSyntax s.stx s.newMap
+  | none   => t?
+
+/-- Applies the transformation to the given info tree. -/
+def SnapshotTreeTransform.transformInfoTree (trans : SnapshotTreeTransform) (t : Elab.InfoTree) : Elab.InfoTree :=
+  trans.transformInfoTree? t |>.getD t
+
+/--
+Applies the position shift of the transformation, if any, to the syntax and reporting range of a
+snapshot task (not to its result).
+-/
+def SnapshotTreeTransform.transformTaskMeta (trans : SnapshotTreeTransform) (t : SnapshotTask α) :
+    SnapshotTask α :=
+  match trans.posShift? with
+  | none   => t
+  | some s => { t with
+    stx? := t.stx?.map s.stx
+    reportingRange := match t.reportingRange with
+      | .some r => .some ⟨s.pos r.start, s.pos r.stop⟩
+      | r       => r }
 
 /-- Composes two `SnapshotTreeTransform`s, applying `inner` first and then `outer`. -/
 def SnapshotTreeTransform.compose (outer inner : SnapshotTreeTransform) : SnapshotTreeTransform where
@@ -248,17 +318,25 @@ def SnapshotTreeTransform.compose (outer inner : SnapshotTreeTransform) : Snapsh
     if inner.addTrailing.stopPos == outer.addTrailing.startPos then
       { inner.addTrailing with stopPos := outer.addTrailing.stopPos }
     else inner.addTrailing
+  posShift? := match outer.posShift?, inner.posShift? with
+    | some o, some i => some { origMap := i.origMap, edits := i.edits ++ o.edits, newMap := o.newMap }
+    | some o, none   => some o
+    | none,   i?     => i?
 
 /-- Reader monad threading a `SnapshotTreeTransform` through `SnapshotTree` construction. -/
 abbrev ToSnapshotTreeM (α : Type) := ReaderT SnapshotTreeTransform Id α
 
 /-- Applies the current `SnapshotTreeTransform` to a `Snapshot`. -/
 def Snapshot.transform (s : Snapshot) : ToSnapshotTreeM Snapshot := do
-  if (← read).isIdentity then
+  let trans ← read
+  if trans.isIdentity then
     return s
-  match s.infoTree?.bind ((← read).transformInfoTree? ·) with
-  | some t => return { s with infoTree? := some t }
-  | none   => return s
+  let mut s := s
+  if let some t := s.infoTree?.bind (trans.transformInfoTree? ·) then
+    s := { s with infoTree? := some t }
+  if let some sh := trans.posShift? then
+    s := { s with diagnostics := s.diagnostics.shift sh }
+  return s
 
 /-- Applies the current `SnapshotTreeTransform` to a `SnapshotTree` and recursively to its children. -/
 partial def SnapshotTree.transform (t : SnapshotTree) : ToSnapshotTreeM SnapshotTree := do
@@ -266,7 +344,8 @@ partial def SnapshotTree.transform (t : SnapshotTree) : ToSnapshotTreeM Snapshot
     return t
   let element ← Snapshot.transform t.element
   let trans ← read
-  let children := t.children.map (·.map (sync := true) (·.transform trans))
+  let children := t.children.map fun c =>
+    trans.transformTaskMeta (c.map (sync := true) (·.transform trans))
   return { element, children }
 
 /--
@@ -315,8 +394,9 @@ the recursive type is not yet available and `f` is the local recursive function.
 -/
 def SnapshotTask.transformWith (t : SnapshotTask α)
     (f : α → ToSnapshotTreeM SnapshotTree) :
-    ToSnapshotTreeM (SnapshotTask SnapshotTree) :=
-  return t.map (sync := true) (f · |>.run (← read))
+    ToSnapshotTreeM (SnapshotTask SnapshotTree) := do
+  let trans ← read
+  return trans.transformTaskMeta (t.map (sync := true) (f · |>.run trans))
 
 /-- Lifts a typed snapshot inside a task to a `SnapshotTree` task via `ToSnapshotTree`. -/
 def SnapshotTask.transform [ToSnapshotTree α] (t : SnapshotTask α) :

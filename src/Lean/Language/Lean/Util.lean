@@ -197,7 +197,8 @@ public def findCmdDataAtPos
       | some infoTree => .pure <| some (cmdParsed.stx, infoTree)
       | none          => cmdParsed.elabSnap.infoTreeSnap.task.map (sync := true) fun s =>
         assert! s.infoTree?.isSome
-        some (cmdParsed.stx, s.infoTree?.get!)
+        -- apply position shift of commands reused below an edit, if any
+        some (cmdParsed.stx, cmdParsed.elabSnap.transform.transformInfoTree s.infoTree?.get!)
     | none => .pure none
 /--
 Finds the info tree of the first snapshot task containing `pos`, asynchronously.
