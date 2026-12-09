@@ -106,3 +106,60 @@ theorem a : True := by
 example (n : Nat) : n = n := by
   dbg_trace "b"; rfl
                --^ goals
+
+/-!
+A half-typed proof line is a parse error that ends the theorem right before the next command, which
+still parses the same: `b` (which uses `a`) is not printed again.
+-/
+-- RESET
+theorem a : True := by
+  trivial
+       --^ sync
+       --^ insert: "\n  exact ("
+
+example : True := by
+  dbg_trace "b"; exact a
+--^ collectDiagnostics
+
+/-!
+A half-typed tactic in the middle of a proof: the theorem ends at the parse error and the rest of
+the proof is skipped, but the next command still lines up with the old one, so `b` is not printed
+again.
+-/
+-- RESET
+theorem a : True := by
+                    --^ sync
+                    --^ insert: "\n  gri"
+  trivial
+
+example : True := by
+  dbg_trace "b"; exact a
+--^ collectDiagnostics
+
+/-!
+A keyword typed into a proof ends the theorem; its parse error is reported while parsing the next
+command, so it must still show up when that command is reused (`b` is not printed again).
+-/
+-- RESET
+theorem a : True := by
+                    --^ sync
+                    --^ insert: "\n  at"
+  trivial
+
+example : True := by
+  dbg_trace "b"; exact a
+--^ collectDiagnostics
+
+/-!
+Editing text that belongs to no command (the rest of a proof that the parser skipped after a parse
+error): the next command did not change, it only moved, so `b` is not printed again.
+-/
+-- RESET
+theorem a : True := by
+  trivial x]
+        --^ sync
+        --^ change: "x" ""
+
+example : True := by
+  dbg_trace "b"; exact a
+--^ collectDiagnostics

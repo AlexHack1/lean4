@@ -406,6 +406,16 @@ register_builtin_option Elab.reuseBelowProofEdit : Bool := {
     are unaffected."
 }
 
+/--
+If non-empty, a file to which every decision about reusing the commands below an edit is appended
+(for debugging `Elab.reuseBelowProofEdit`).
+-/
+register_builtin_option Elab.reuseBelowProofEdit.log : String := {
+  defValue := ""
+  descr := "(debugging) if non-empty, a file to which the decision about reusing the commands \
+    below each edit is appended (see `Elab.reuseBelowProofEdit`)"
+}
+
 /-! ## Reuse below a proof-only edit
 
 When an edit only changes the proof of a theorem, no later command can be affected by it: later
@@ -499,34 +509,59 @@ private partial def shiftCmds (sh : PosShift) (snap : CommandParsedSnapshot) :
     nextCmdSnap? }
 
 /--
-Decides whether the edit that changed command `old` (now parsed as `stx` with resulting
-`parserState`) cannot affect any command below it, so that all old commands below it can be
-reused. That is the case if the edit
-* only changed the proof of a theorem (later commands only see its statement), or
-* only changed whitespace after the command's last token (any kind of command; its meaning is
-  unchanged).
-
-If so, returns the old next command and the position shift to apply.
+Reports a decision about reusing the commands below an edit: on stderr if `trace.Elab.reuse` is set,
+and appended to the file `Elab.reuseBelowProofEdit.log` if that is set.
 -/
-private def checkReuseBelow (old : CommandParsedSnapshot) (stx : Syntax)
-    (parserState : Parser.ModuleParserState) (opts : Options) :
-    LeanProcessingM (Option (SnapshotTask CommandParsedSnapshot × PosShift)) := do
+private def traceReuseBelow (ctx : LeanProcessingContext) (opts : Options) (stx : Syntax)
+    (msg : String) : BaseIO Unit := do
+  let line (p? : Option String.Pos.Raw) := p?.map (ctx.fileMap.toPosition · |>.line) |>.getD 0
+  let msg := s!"edit at line {line ctx.firstDiffPos?}, command at line {line stx.getPos?}: {msg}"
+  if opts.getBool `trace.Elab.reuse then
+    let _ ← (IO.eprintln s!"reuse below edit: {msg}").toBaseIO
+  let log := Elab.reuseBelowProofEdit.log.get opts
+  unless log.isEmpty do
+    let _ ← (show IO Unit from do
+      let h ← IO.FS.Handle.mk log .append
+      h.putStrLn s!"{← IO.monoMsNow} {ctx.fileName}: {msg}").toBaseIO
+
+/--
+How positions move from the previous text to the current one, if commands below an edit may be
+reused at all (`Elab.reuseBelowProofEdit`, and not on the command line).
+-/
+private def editShift? (opts : Options) : LeanProcessingM (Option PosShift) := do
   let ctx ← read
   unless Elab.reuseBelowProofEdit.get opts && !internal.cmdlineSnapshots.get opts do
     return none
-  let some firstDiff := ctx.firstDiffPos? | return none
-  let some oldEditEnd := ctx.oldEditEnd? | return none
-  let some oldInputCtx := ctx.oldInputCtx? | return none
-  let some oldNext := old.nextCmdSnap? | return none
-  let trace (msg : String) : BaseIO Unit := do
-    if opts.getBool `trace.Elab.reuse then
-      let _ ← (IO.eprintln s!"reuse below edit: {msg}").toBaseIO
+  let (some oldEditEnd, some oldInputCtx) := (ctx.oldEditEnd?, ctx.oldInputCtx?) | return none
   let editDelta := Int.ofNat ctx.inputString.utf8ByteSize -
     Int.ofNat oldInputCtx.inputString.utf8ByteSize
+  return some { origMap := oldInputCtx.fileMap, edits := #[(oldEditEnd, editDelta)]
+                newMap := ctx.fileMap }
+
+/--
+First half of reusing the commands below an edit (see `Elab.reuseBelowProofEdit`): decides whether
+the edit that changed command `old` (now parsed as `stx`) leaves the meaning of everything below
+it unchanged. That is the case if the edit
+* only changed the proof of a theorem (later commands only see its statement), or
+* only changed whitespace after the command's last token (any kind of command).
+
+If so, returns the old next command and the position shift as a candidate. The candidate is only
+used if the next command lines up with it, see `linesUp`. This also covers proofs that do not parse
+any more (e.g. a half-typed tactic): the rest of the proof is then skipped by the parser, which
+does not matter as long as the next command lines up.
+-/
+private def checkReuseBelow (old : CommandParsedSnapshot) (stx : Syntax) (opts : Options) :
+    LeanProcessingM (Option (SnapshotTask CommandParsedSnapshot × PosShift)) := do
+  let ctx ← read
+  let some sh ← editShift? opts | return none
+  let some firstDiff := ctx.firstDiffPos? | return none
+  let some oldNext := old.nextCmdSnap? | return none
+  let trace := traceReuseBelow ctx opts stx
+  let some (oldEditEnd, editDelta) := sh.edits[0]? | return none
   -- 1a. whitespace-only edit after the command's last token (any kind of command)
   let newEditEnd := (Int.ofNat oldEditEnd.byteIdx + editDelta).toNat
   let wsOnly := old.stx.getTailPos?.any (· ≤ firstDiff) &&
-    isWhitespaceRange oldInputCtx.inputString firstDiff.byteIdx oldEditEnd.byteIdx &&
+    isWhitespaceRange sh.origMap.source firstDiff.byteIdx oldEditEnd.byteIdx &&
     isWhitespaceRange ctx.inputString firstDiff.byteIdx newEditEnd
   -- 1b. otherwise: old and new command are theorems with the same header, and the edit starts in
   -- the proof
@@ -538,21 +573,33 @@ private def checkReuseBelow (old : CommandParsedSnapshot) (stx : Syntax)
     unless proofStart == proofStart' && proofStart ≤ firstDiff && headersEq do
       trace "edit is neither whitespace-only nor inside a theorem's proof"
       return none
-  -- 2. the edit ends inside the command, and the new command absorbs exactly the whole edit, so
-  -- the text after it is unchanged and parses to the same commands as before
-  unless oldEditEnd ≤ old.parserState.pos &&
-      Int.ofNat parserState.pos.byteIdx == Int.ofNat old.parserState.pos.byteIdx + editDelta &&
-      parserState.recovering == old.parserState.recovering do
-    trace "edit changes where the command ends"
-    return none
-  -- 3. all later commands are completely elaborated and, for proof edits, none of them observes
-  -- proofs (after a whitespace-only edit the command's results, proof included, are unchanged)
+  -- 2. all later commands are completely elaborated and, for proof edits, none of them observes
+  -- proofs (after a whitespace-only edit the command's results, proof included, are unchanged).
+  -- If the previous edit came only moments ago (editors may send one keystroke as several
+  -- changes), its processing may not have decided yet what follows this command: give it up to
+  -- 100ms to fill in the next command (with the reused commands, or with ones still being checked).
+  unless (← IO.hasFinished oldNext.task) do
+    let timeout ← BaseIO.asTask (prio := .dedicated) (IO.sleep 100)
+    let _ ← IO.waitAny [oldNext.task.map (sync := true) fun _ => (), timeout]
   unless (← areReusableCmds oldNext (checkObservers := !wsOnly)) do
     trace "later commands are still running or observe proofs"
     return none
-  trace s!"reusing all later commands after {if wsOnly then "whitespace-only" else "proof-only"} edit"
-  return some (oldNext, { origMap := oldInputCtx.fileMap, edits := #[(oldEditEnd, editDelta)]
-                          newMap := ctx.fileMap })
+  return some (oldNext, sh)
+
+/--
+Second half of reusing the commands below an edit: whether the command parsed right after the
+edited one (`stx`, ending in `parserState`) is the old next command `oldNext`, moved by `sh`. It
+must start after the edit, where `oldNext` started, and parse to the same syntax with the same end
+state. Parsing is deterministic and the text from there on is the old text, so then all following
+commands parse as before, too.
+-/
+private def linesUp (oldNext : CommandParsedSnapshot) (sh : PosShift) (stx : Syntax)
+    (parserState : Parser.ModuleParserState) : LeanProcessingM Bool := do
+  let some oldEditEnd := (← read).oldEditEnd? | return false
+  return oldNext.stx.getPos?.any (oldEditEnd ≤ ·) &&
+    parserState.pos == sh.pos oldNext.parserState.pos &&
+    parserState.recovering == oldNext.parserState.recovering &&
+    (sh.stx oldNext.stx).eqWithInfo stx
 
 /--
 Entry point of the Lean language processor.
@@ -612,7 +659,7 @@ where
                   let prom ← IO.Promise.new
                   let cancelTk ← IO.CancelToken.new
                   parseCmd oldCmd newParserState oldProcSuccess.cmdState prom (sync := true)
-                    cancelTk [] ctx
+                    cancelTk [] none ctx
                   return .finished none {
                     diagnostics := .empty
                     metaSnap := .finished newStx {
@@ -732,7 +779,7 @@ where
       }
       let prom ← IO.Promise.new
       let cancelTk ← IO.CancelToken.new
-      parseCmd none parserState cmdState prom (sync := true) cancelTk [] ctx
+      parseCmd none parserState cmdState prom (sync := true) cancelTk [] none ctx
       return {
         diagnostics := .empty
         metaSnap := .finished stx {
@@ -747,7 +794,9 @@ where
 
   parseCmd (old? : Option CommandParsedSnapshot) (parserState : Parser.ModuleParserState)
       (cmdState : Command.State) (prom : IO.Promise CommandParsedSnapshot) (sync : Bool)
-      (parseCancelTk : IO.CancelToken) (revCmds : List Syntax) : LeanProcessingM Unit := do
+      (parseCancelTk : IO.CancelToken) (revCmds : List Syntax)
+      (reuseCand? : Option (SnapshotTask CommandParsedSnapshot × PosShift)) :
+      LeanProcessingM Unit := do
     let ctx ← read
 
     let unchanged old newParserState : BaseIO Unit :=
@@ -764,7 +813,7 @@ where
           -- elaboration reuse
           BaseIO.chainTask (sync := true) oldNext.task fun oldNext => do
             parseCmd oldNext newParserState oldResult.cmdState newProm sync cancelTk
-              (old.stx :: revCmds) ctx
+              (old.stx :: revCmds) none ctx
         prom.resolve <| { old with nextCmdSnap? := some {
           stx? := none
           reportingRange := .some ⟨newParserState.pos, ctx.endPos⟩
@@ -790,6 +839,23 @@ where
       profileit "parsing" scope.opts fun _ =>
         Parser.parseCommand ctx.toInputContext pmctx parserState .empty
 
+    -- keeps `oldCmd` and all old commands after it, moved by `sh`, in place of this command; keeps
+    -- the new parse messages, which may be about text skipped before this command (such as the rest
+    -- of a proof that does not parse any more)
+    let reuseFrom (oldCmd : CommandParsedSnapshot) (sh : PosShift) : BaseIO Unit := do
+      traceReuseBelow ctx scope.opts stx "reusing all later commands"
+      prom.resolve { (← shiftCmds sh oldCmd) with
+        diagnostics := (← Snapshot.Diagnostics.ofMessageLog msgLog) }
+
+    -- the command before was edited without changing the meaning of what follows (see
+    -- `checkReuseBelow`): if this command lines up with the old one, keep all old commands from here
+    if let some (oldNext, sh) := reuseCand? then
+      let oldNextSnap := oldNext.task.get
+      if (← linesUp oldNextSnap sh stx parserState) then
+        return (← reuseFrom oldNextSnap sh)
+      traceReuseBelow ctx scope.opts stx "next command does not line up with the old one"
+      oldNext.cancelRec
+
     -- semi-fast path
     let mut reuseBelow? : Option (SnapshotTask CommandParsedSnapshot × PosShift) := none
     if let some old := old? then
@@ -799,8 +865,15 @@ where
       if stx.eqWithInfo old.stx then
         -- Here we must make sure to pass the *new* parser state; see NOTE in `unchanged`
         return (← unchanged old parserState)
+      -- Same command, only moved: the edit was entirely before it, in text that belongs to no
+      -- command (skipped by the parser after a parse error), so no command changed and this and
+      -- all later commands can be kept; see `Elab.reuseBelowProofEdit`
+      if let some sh ← editShift? scope.opts then
+        if (← areReusableCmds (.finished none old) (checkObservers := false)) &&
+            (← linesUp old sh stx parserState) then
+          return (← reuseFrom old sh)
       -- If the edit cannot affect later commands, keep them; see `Elab.reuseBelowProofEdit`
-      reuseBelow? ← checkReuseBelow old stx parserState scope.opts
+      reuseBelow? ← checkReuseBelow old stx scope.opts
       if reuseBelow?.isNone then
         -- On first change, immediately cancel old invocation for all subsequent commands. This
         -- includes setting the global parse cancellation token, which is stored in
@@ -816,6 +889,8 @@ where
       if let some old := old? then
         -- all of `old` is discarded, so cancel all of it
         toSnapshotTree old |>.children.forM (·.cancelRec)
+      if let some (oldNext, _) := reuseBelow? then
+        oldNext.cancelRec
 
       -- this is a bit ugly as we don't want to adjust our API with `Option`s just for cancellation
       -- (as no-one should look at this result in that case) but anything containing `Environment`
@@ -946,12 +1021,11 @@ where
             cancelTk? := none
           }
       if let some next := next? then
-        if let some (oldNext, sh) := reuseBelow? then
-          -- edit cannot affect later commands: keep them, moved to their new positions
-          next.resolve (← shiftCmds sh oldNext.task.get)
-        else
-          -- We're definitely off the fast-forwarding path now
-          parseCmd none parserState cmdState next (sync := false) elabCmdCancelTk (stx :: revCmds) ctx
+        -- We're definitely off the fast-forwarding path now
+        parseCmd none parserState cmdState next (sync := false) elabCmdCancelTk (stx :: revCmds)
+          reuseBelow? ctx
+      else if let some (oldNext, _) := reuseBelow? then
+        oldNext.cancelRec
 
   doElab (stx : Syntax) (revCmds : List Syntax) (cmdState : Command.State) (beginPos : String.Pos.Raw)
       (snap : SnapshotBundle DynamicSnapshot) (cancelTk : IO.CancelToken) :
@@ -1001,7 +1075,7 @@ def processCommands (inputCtx : Parser.InputContext) (parserState : Parser.Modul
     BaseIO (Task CommandParsedSnapshot) := do
   let prom ← IO.Promise.new
   let cancelTk ← IO.CancelToken.new
-  process.parseCmd (old?.map (·.2)) parserState commandState prom (sync := true) cancelTk []
+  process.parseCmd (old?.map (·.2)) parserState commandState prom (sync := true) cancelTk [] none
     |>.run (old?.map (·.1))
     |>.run { inputCtx with }
   return prom.result!

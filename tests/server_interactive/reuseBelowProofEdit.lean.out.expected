@@ -211,3 +211,119 @@ b
      "fvarIds": []}],
    "goalPrefix": "⊢ ",
    "ctx": {"__rpcref": "4"}}]}
+b
+{"version": 2,
+ "uri": "file:///reuseBelowProofEdit.lean",
+ "isIncremental": false,
+ "diagnostics":
+ [{"source": "Lean 4",
+   "severity": 1,
+   "range":
+   {"start": {"line": 3, "character": 9}, "end": {"line": 7, "character": 7}},
+   "message":
+   "unexpected token 'example'; expected ')', '_', identifier or term",
+   "fullRange":
+   {"start": {"line": 3, "character": 9}, "end": {"line": 7, "character": 7}}},
+  {"source": "Lean 4",
+   "severity": 3,
+   "range":
+   {"start": {"line": 7, "character": 0}, "end": {"line": 8, "character": 0}},
+   "message": "Goals accomplished!",
+   "leanTags": [2],
+   "isSilent": true,
+   "fullRange":
+   {"start": {"line": 7, "character": 0},
+    "end": {"line": 8, "character": 24}}}]}
+b
+{"version": 2,
+ "uri": "file:///reuseBelowProofEdit.lean",
+ "isIncremental": false,
+ "diagnostics":
+ [{"source": "Lean 4",
+   "severity": 1,
+   "range":
+   {"start": {"line": 1, "character": 20}, "end": {"line": 2, "character": 0}},
+   "message": "unsolved goals\n⊢ True",
+   "leanTags": [1],
+   "fullRange":
+   {"start": {"line": 1, "character": 20}, "end": {"line": 2, "character": 5}}},
+  {"source": "Lean 4",
+   "severity": 1,
+   "range":
+   {"start": {"line": 2, "character": 3}, "end": {"line": 2, "character": 3}},
+   "message": "unknown tactic",
+   "fullRange":
+   {"start": {"line": 2, "character": 3}, "end": {"line": 2, "character": 3}}},
+  {"source": "Lean 4",
+   "severity": 3,
+   "range":
+   {"start": {"line": 7, "character": 0}, "end": {"line": 8, "character": 0}},
+   "message": "Goals accomplished!",
+   "leanTags": [2],
+   "isSilent": true,
+   "fullRange":
+   {"start": {"line": 7, "character": 0},
+    "end": {"line": 8, "character": 24}}}]}
+b
+{"version": 2,
+ "uri": "file:///reuseBelowProofEdit.lean",
+ "isIncremental": false,
+ "diagnostics":
+ [{"source": "Lean 4",
+   "severity": 1,
+   "range":
+   {"start": {"line": 1, "character": 20}, "end": {"line": 1, "character": 22}},
+   "message": "unsolved goals\n⊢ True",
+   "leanTags": [1],
+   "fullRange":
+   {"start": {"line": 1, "character": 20},
+    "end": {"line": 1, "character": 22}}},
+  {"source": "Lean 4",
+   "severity": 1,
+   "range":
+   {"start": {"line": 2, "character": 2}, "end": {"line": 2, "character": 4}},
+   "message": "unexpected token 'at'; expected command",
+   "fullRange":
+   {"start": {"line": 2, "character": 2}, "end": {"line": 2, "character": 4}}},
+  {"source": "Lean 4",
+   "severity": 3,
+   "range":
+   {"start": {"line": 7, "character": 0}, "end": {"line": 8, "character": 0}},
+   "message": "Goals accomplished!",
+   "leanTags": [2],
+   "isSilent": true,
+   "fullRange":
+   {"start": {"line": 7, "character": 0},
+    "end": {"line": 8, "character": 24}}}]}
+b
+{"version": 2,
+ "uri": "file:///reuseBelowProofEdit.lean",
+ "isIncremental": false,
+ "diagnostics":
+ [{"source": "Lean 4",
+   "severity": 3,
+   "range":
+   {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}},
+   "message": "Goals accomplished!",
+   "leanTags": [2],
+   "isSilent": true,
+   "fullRange":
+   {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 9}}},
+  {"source": "Lean 4",
+   "severity": 1,
+   "range":
+   {"start": {"line": 2, "character": 10}, "end": {"line": 2, "character": 11}},
+   "message": "unexpected token ']'; expected command",
+   "fullRange":
+   {"start": {"line": 2, "character": 10},
+    "end": {"line": 2, "character": 11}}},
+  {"source": "Lean 4",
+   "severity": 3,
+   "range":
+   {"start": {"line": 6, "character": 0}, "end": {"line": 7, "character": 0}},
+   "message": "Goals accomplished!",
+   "leanTags": [2],
+   "isSilent": true,
+   "fullRange":
+   {"start": {"line": 6, "character": 0},
+    "end": {"line": 7, "character": 24}}}]}
